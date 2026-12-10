@@ -60,8 +60,29 @@ class ReceiptChain:
 def verify_receipts(receipts: list[dict]) -> list[str]:
     """Return a list of problems found; an empty list means the chain is
     intact: sequence is continuous, every link matches, and every hash
-    recomputes over the receipt's actual contents."""
+    recomputes over the receipt's actual contents.
+
+    Two completeness guards apply on top of the link checks, mirroring
+    the attestation path (``attestation.py`` refuses the same cases):
+
+    * an empty chain is never valid — there is nothing to verify, and
+      blessing it would let an empty file pose as a completed run;
+    * the chain must end in a terminal ``final`` receipt — a chain cut
+      short before its ``final`` receipt is a truncated run, not a
+      complete one, however well its remaining links hash.
+
+    Honest limit: these guards cannot detect every truncation. A chain
+    is unkeyed SHA-256, so nothing in the chain itself proves it is the
+    *whole* chain a run produced; only the signed attestation pins the
+    receipt count and terminal hash against a trusted key. Verify the
+    attestation (``attest_receipts.py``) when completeness matters."""
     problems: list[str] = []
+    if not receipts:
+        problems.append(
+            "empty receipt chain: no receipts to verify — an empty chain "
+            "is refused, never valid"
+        )
+        return problems
     prev = GENESIS_HASH
     for i, r in enumerate(receipts):
         if r.get("seq") != i:
@@ -77,6 +98,13 @@ def verify_receipts(receipts: list[dict]) -> list[str]:
                 "the fact"
             )
         prev = r.get("hash", prev)
+    terminal = receipts[-1]
+    if terminal.get("kind") != "final":
+        problems.append(
+            f"receipt {len(receipts) - 1}: chain does not end in a terminal "
+            f"'final' receipt (last kind is {terminal.get('kind')!r}) — the "
+            "chain is truncated or incomplete"
+        )
     return problems
 
 

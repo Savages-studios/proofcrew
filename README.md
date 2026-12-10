@@ -3,9 +3,11 @@
 **A Nemotron crew on Nebius Token Factory where no agent grades its own homework — and every run leaves proof.**
 
 Give ProofCrew a task. A planner splits it in two, two workers execute in
-parallel, an independent screener checks their work, the workers
-cross-verify *each other*, and the planner adjudicates **only** if they
-disagree. What you get back is the deliverable **plus a SHA-256 hash-chained
+parallel, an independent screener checks their work — and its verdict
+**gates**: a failed screen sends the run to adjudication instead of
+shipping the failed work — the workers cross-verify *each other*, and the
+planner adjudicates **only** if they disagree or the screen failed a
+worker. What you get back is the deliverable **plus a SHA-256 hash-chained
 receipt file and an Ed25519 signed attestation**. Verify the chain offline
 with the standard library, and verify the signature using `cryptography` and
 an independently trusted public key.
@@ -57,13 +59,14 @@ discipline:
           └───────┬────────┘
         ┌─────────▼──────────┐
         │ SCREEN — Nemotron  │  independent screen of both outputs;
-        │ 3 Nano (30B-A3B)   │  Nano produced none of the work
+        │ 3 Nano (30B-A3B)   │  Nano produced none of the work; a
+        │                    │  failed screen escalates to adjudication
         └─────────┬──────────┘
         ┌─────────▼──────────┐
         │ CROSS-VERIFY       │  worker A verifies B's output,
         │ Super ⇄ Super      │  worker B verifies A's — never their own
         └─────────┬──────────┘
-            agree │ disagree
+   agree + screen pass │ disagree or screen failed
         ┌─────────┴──────────┐
         ▼                    ▼
    assemble parts      ADJUDICATE — Ultra returns,
@@ -175,11 +178,31 @@ python3 verify_receipts.py proofcrew-out/receipts.jsonl
 Edit one byte of any receipt and re-run: it reports `CHAIN INVALID` and
 names the broken receipt. The unit tests prove this, including the case
 where an attacker recomputes the tampered receipt's own hash (the next
-link still breaks). One honest limit, again: the chain is unkeyed
-SHA-256 — it detects alteration, it does not authenticate the author. Verify the signed attestation separately:
+link still breaks). Two completeness guards apply as well: an **empty
+chain is refused** (a zero-byte receipts file is `CHAIN INVALID`, exit 1,
+never a valid run), and a chain that does not end in a terminal `final`
+receipt is **truncated**, not complete. One honest limit, again: the
+chain is unkeyed SHA-256 — it detects alteration, it does not
+authenticate the author, and it cannot by itself prove it was not
+truncated to a prefix that still ends in a `final` receipt; that shape
+of prefix-truncation is undetectable without the signed attestation,
+which pins the receipt count and terminal hash. Verify the signed
+attestation separately:
 
 ```bash
 python3 attest_receipts.py verify proofcrew-out/receipts.jsonl proofcrew-out/deliverable.md proofcrew-out/attestation.json /trusted/operator-ed25519-public.pem
+```
+
+### Multi-operator quorum
+
+When one operator's signature is not enough, several independent
+operators can each sign the same evidence and a package is accepted
+only when at least a threshold of *distinct* pinned operators verify
+(the same public key under two names counts once):
+
+```bash
+python3 attest_receipts.py sign-quorum proofcrew-out/receipts.jsonl proofcrew-out/deliverable.md proofcrew-out/quorum.json --signer alice=/keys/alice-private.pem --signer bob=/keys/bob-private.pem
+python3 attest_receipts.py verify-quorum proofcrew-out/receipts.jsonl proofcrew-out/deliverable.md proofcrew-out/quorum.json --threshold 2 --trust alice=/trusted/alice-public.pem --trust bob=/trusted/bob-public.pem
 ```
 
 Pin the public key through an independent trusted channel. See
@@ -219,8 +242,10 @@ comparison report, and a rywalker.com research page on Nebius.
 *neither* worker: A drew "Vague placeholders, no concrete model list or
 citations"; B drew "Some claims not directly supported by cited
 sources"; cross-cutting flags: "Unsupported claims", "Missing
-citations". The screen is recorded in the chain; it informs, it does
-not gate.
+citations". In this historical (Oct 30, 2026) run the screen was
+recorded in the chain but did not gate. That is no longer the behavior:
+a failed screen now escalates the run to adjudication, which reworks
+the flagged work — see "How it works".
 
 **Cross-verify — each Super checks the other.** Worker B agreed with
 A's skeleton (no issues). Worker A **disagreed** with B, on four
@@ -254,14 +279,23 @@ section.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m pytest tests/ -v
 ```
+
+CI runs pytest, not `unittest discover`: several test modules are plain
+pytest-style functions (the quorum tests, for one), which unittest
+discover silently collects zero of.
 
 The offline tests require no network or API key: the hash chain (valid chain passes;
 tampered payload, tampered hash, rehashed tamper, and dropped receipt all
-fail), the shipped `verify_receipts.py` against real files (accepts valid,
-rejects tampered), the adjudication gate (adjudicator fires only on
-disagreement; unparseable reviews escalate), grounding honesty
+fail; an empty chain and a chain truncated before its terminal `final`
+receipt also fail), the shipped `verify_receipts.py` against real files (accepts valid,
+rejects tampered, empty, and truncated), the adjudication gate (adjudicator fires only on
+disagreement or a failed screen; unparseable reviews and unparseable
+screens escalate), the screen gate (a screener `pass: false` for either
+worker escalates to adjudication), the multi-operator quorum (positive
+two-operator acceptance at threshold, plus rejection paths and the
+`attest_receipts.py` quorum CLI round-trip), grounding honesty
 (`grounded: false` without a Tavily key; research text reaches worker B
 with one), and citations (a grounded run's Sources section carries exactly
 the retrieved URLs into the final deliverable on both the assembly and
@@ -275,12 +309,16 @@ only — never in the shipped path.
 proofcrew/
   config.py     environment configuration (keys, model IDs, base URL)
   transport.py  Token Factory transport (OpenAI-compatible)
-  crew.py       the five-stage orchestration + adjudication gate
+  crew.py       the five-stage orchestration + screen/adjudication gates
   tavily.py     Tavily search client (httpx)
   receipts.py   hash-chain receipts + verification (stdlib only)
+  attestation.py  Ed25519 attestation over a completed package
+  quorum.py     multi-operator attestation quorum (used by attest_receipts.py)
+  signed_run.py run + sign + self-check wrapper
 run.py          CLI entry point
 app.py          web UI entry point (stdlib http.server)
 verify_receipts.py  standalone chain verifier (stdlib only)
+attest_receipts.py  sign/verify a package, incl. sign-quorum/verify-quorum
 tests/          unit tests with fake transports
 ```
 

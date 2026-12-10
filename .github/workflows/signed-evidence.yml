@@ -18,6 +18,10 @@ jobs:
       - name: Record exact checked-out source SHA
         run: git rev-parse HEAD
       - name: Install actual signature dependency
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt pytest
       - name: Run all source tests including real local Ed25519 signatures
-        run: PYTHONPATH=. python -m unittest discover -s tests -v
+        # pytest, not unittest discover: several test modules are plain
+        # pytest-style functions (e.g. tests/test_quorum.py), which
+        # unittest discover silently collects ZERO of — those tests ran
+        # locally but never in CI. pytest collects every test in tests/.
+        run: PYTHONPATH=. python -m pytest tests/ -v
