@@ -58,6 +58,26 @@ class TestReceiptChain(unittest.TestCase):
         del receipts[1]
         self.assertTrue(verify_receipts(receipts))
 
+    def test_empty_chain_fails(self):
+        # Regression (FATAL #9): an empty chain used to verify as valid —
+        # verify_receipts([]) returned no problems and the shipped script
+        # printed CHAIN VALID with exit 0 on a zero-byte file.
+        problems = verify_receipts([])
+        self.assertTrue(problems, "an empty chain must never verify")
+        self.assertTrue(any("empty" in p for p in problems))
+
+    def test_chain_truncated_before_final_fails(self):
+        # A prefix of a genuine chain whose links all hash must still
+        # fail: it does not end in the terminal 'final' receipt.
+        receipts = copy.deepcopy(sample_chain().receipts)[:-1]
+        problems = verify_receipts(receipts)
+        self.assertTrue(problems, "a truncated chain must fail verification")
+        self.assertTrue(any("final" in p for p in problems))
+
+    def test_single_receipt_prefix_fails(self):
+        receipts = copy.deepcopy(sample_chain().receipts)[:1]
+        self.assertTrue(verify_receipts(receipts))
+
     def test_genesis_link(self):
         chain = sample_chain()
         self.assertEqual(chain.receipts[0]["prev_hash"], "0" * 64)
@@ -87,6 +107,26 @@ class TestShippedVerifierScript(unittest.TestCase):
         proc = self._run_verifier(path)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("CHAIN VALID", proc.stdout)
+
+    def test_verifier_rejects_empty_file(self):
+        fh = tempfile.NamedTemporaryFile(
+            "w", suffix=".jsonl", delete=False, encoding="utf-8"
+        )
+        fh.close()
+        proc = self._run_verifier(fh.name)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("CHAIN INVALID", proc.stdout)
+        self.assertNotIn("CHAIN VALID —", proc.stdout)
+
+    def test_verifier_rejects_truncated_file(self):
+        path = self._write(sample_chain())
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.writelines(lines[:-1])  # drop the terminal 'final' receipt
+        proc = self._run_verifier(path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("CHAIN INVALID", proc.stdout)
 
     def test_verifier_rejects_tampered_file(self):
         path = self._write(sample_chain())

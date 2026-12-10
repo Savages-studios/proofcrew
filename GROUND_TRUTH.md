@@ -1,7 +1,7 @@
 # proofcrew — Ground Truth
 
-**Last verified:** 2026-11-09 (Pass 2 + D1 fix pass — full re-verification against the tree below: every component read in code, suite executed on the merged tree, PR state read from the GitHub API; the D1 sections were re-verified against the fixed tree and live server runs the same night)
-**Canonical branch:** main @ b082236d3688bb4d9c0384ac3be75a1416fe4583 (post-PR #12 merge; this file's own commit sits on top)
+**Last verified:** 2026-12-09 (red-team fix pass — FATAL #9 empty/truncated chain, SERIOUS #35 quorum/CI, SERIOUS #36 screen gate: code changed, probes re-run, suite executed on this tree; head and PR state read from the GitHub API). Prior full verification 2026-11-09 (Pass 2 + D1 fix pass).
+**Canonical branch:** main @ 6d07f95eee9a0a0586605098d77c9e0207591208 (verified via the GitHub API 2026-12-09; the 2026-12-09 fix pass lands on top of it via its own PR)
 
 ## What this repo is
 
@@ -19,27 +19,29 @@ demo surface (D1, D2 below).
 
 ## Verified current state
 
-- **Head:** `b082236d3688bb4d9c0384ac3be75a1416fe4583` — merge of
-  PR #12 (D3 GROUND_TRUTH Pass 2); the D1 fix lands on top of it via
-  its own PR. Lineage since the previous GT: `f39bde74` (PR #5) →
-  `33f1c67e` (PR #8, optional attestations wired into CLI and web
-  runs) → `b5314311` (PR #9, model defaults pinned to live IDs) →
-  `a6099ac2` (PR #11, D2 guard) → `b082236d` (PR #12).
-- **Open PRs:** exactly one — **PR #10**, "Evolution: Independent
-  multi-operator Ed25519 attestation quorum" (branch
-  `evolution/proof-bound-20261105`). Unlanded. Its tests prove the
-  rejection paths; no positive multi-operator acceptance test exists
-  yet, which is the recorded condition for calling the quorum
-  verified (fix plan §6.3).
-- **Tests (executed 2026-11-09 on this exact tree, post-D1-fix):**
-  `python3 -m pytest tests/ -q` → **71 passed**;
-  `python3 -m unittest discover -s tests` → **70 tests, OK**.
-  (The counts differ by one because pytest and unittest count one
-  subtest-bearing test differently; both runners are fully green.
-  Pre-D2 baseline on `b5314311` measured the same way: 44 passed;
-  pre-D1-fix baseline on `b082236d`: 51 pytest / 50 unittest. The
-  D1 fix added 20 tests in `tests/test_app_run_auth.py` and modified
-  no existing test.)
+- **Head (base of the 2026-12-09 fix pass):**
+  `6d07f95eee9a0a0586605098d77c9e0207591208`, read from the GitHub
+  API 2026-12-09. The earlier head claim (`b082236d…`, PR #12 era)
+  is superseded.
+- **Open PRs:** none at the 2026-12-09 API check. The quorum
+  previously recorded as open PR #10 is **in the tree** at this head
+  (`proofcrew/quorum.py`, `tests/test_quorum.py`) — the old
+  "unlanded PR" record was stale in both directions: the code had
+  landed, but nothing in the shipped path called it and CI never ran
+  its tests. The 2026-12-09 fix pass wires it into the shipped
+  `attest_receipts.py` CLI (`sign-quorum` / `verify-quorum`) and adds
+  the positive multi-operator acceptance tests whose absence was the
+  recorded condition for calling the quorum verified.
+- **Tests (executed 2026-12-09 on this tree, post-fix):**
+  `python3 -m pytest tests/ -q` → **89 passed**;
+  `python3 -m unittest discover -s tests` → **80 tests, OK**.
+  Baselines measured the same day pre-fix: 74 pytest / 70 unittest.
+  The fix pass added 15 tests (5 receipt-chain completeness, 5 quorum
+  — including positive acceptance and the CLI round-trip — and 5
+  screen-gate). CI (`.github/workflows/signed-evidence.yml`) now runs
+  **pytest**: unittest discover silently collects zero of the
+  pytest-style quorum tests, which is why the counts differ and why
+  the quorum's tests previously never ran in CI.
 
 ## Component-by-component state
 
@@ -49,11 +51,35 @@ demo surface (D1, D2 below).
   else, including an unparseable review, escalates
   (`verdict_of`/`needs_adjudication`). The screener's
   `evidence_sufficient` gates worker B's citations only on an
-  explicit `false`. All model calls go through the
+  explicit `false`. **Screen gate (2026-12-09, SERIOUS #36 FIXED):**
+  the screener also gates the work itself — `screen_passed` is true
+  only when the screen explicitly passes both workers; a
+  `pass: false` for either worker, or an unparseable screen,
+  escalates the run to adjudication (the adjudicator receives the
+  screen verdict and reworks the flagged work), and the final
+  receipt records `screen_passed`. Before this fix a failed screen
+  changed nothing downstream. All model calls go through the
   `ChatTransport` protocol — no direct network code here.
 - **`proofcrew/receipts.py`** — VERIFIED. SHA-256 hash chain over
   canonical JSON; `verify_receipts` returns the list of problems
-  (empty = valid); `load_receipts` parses strictly.
+  (empty = valid); `load_receipts` parses strictly. **Completeness
+  guards (2026-12-09, FATAL #9 FIXED):** an empty chain returns a
+  problem (never valid), and a chain not ending in a terminal
+  `final` receipt returns a problem — mirroring the attestation
+  path's existing guards. Stated limit, in code and in the
+  verifier's output: a prefix-truncation that still ends in a
+  `final` receipt is undetectable from the unkeyed chain alone;
+  only the signed attestation pins receipt count and terminal hash.
+- **`proofcrew/quorum.py`** — VERIFIED (2026-12-09, SERIOUS #35
+  FIXED). Multi-operator Ed25519 quorum: distinct pinned operators
+  sign identical evidence; verification deduplicates by public-key
+  fingerprint and accepts iff the valid count meets the threshold.
+  Wired into the shipped path via `attest_receipts.py sign-quorum`
+  / `verify-quorum`. Tests now include positive multi-operator
+  acceptance (two distinct operators meet threshold 2, not
+  threshold 3), tampered-deliverable rejection, and a CLI
+  sign/verify round-trip, alongside the original rejection paths —
+  and CI runs them (pytest, below).
 - **`proofcrew/attestation.py`** — VERIFIED, fail-closed.
   Domain-separated Ed25519 signature over the receipt chain, the
   deliverable digest, and the signing key's id. Verification
@@ -89,8 +115,12 @@ demo surface (D1, D2 below).
   `receipts.jsonl` and self-checks the chain before exiting.
 - **`verify_receipts.py` / `attest_receipts.py`** — VERIFIED
   standalone checkers. `verify_receipts.py` is standard-library
-  only (imports `proofcrew.receipts` only); `attest_receipts.py`
-  additionally needs `cryptography` for Ed25519.
+  only (imports `proofcrew.receipts` only); on an empty file it now
+  prints `CHAIN INVALID` and exits 1 (pre-fix it printed
+  `CHAIN VALID`, exit 0 — FATAL #9), and on a chain truncated
+  before its `final` receipt likewise. `attest_receipts.py`
+  additionally needs `cryptography` for Ed25519, and carries the
+  quorum subcommands (`sign-quorum` / `verify-quorum`).
 - **`app.py`** (demo web UI) — VERIFIED. Single in-memory
   last-run state behind a lock. **D2 FIXED by PR #11:**
   `POST /run` validates `Content-Length` before reading any body
@@ -154,22 +184,37 @@ demo surface (D1, D2 below).
   previous GT; not re-checked this pass.)
 - **No production signing key exists** or is claimed anywhere in
   this repo; fixtures are test-only.
-- **PR #10's quorum is not verified** — rejection paths only
-  (see Open PRs above).
+- **FIXED 2026-12-09 (red-team pass):** FATAL #9 (standalone
+  verifier blessed empty and prefix-truncated chains), SERIOUS #35
+  (quorum dead code; its tests never ran under CI's unittest
+  discover — CI now runs pytest and the quorum is wired into
+  `attest_receipts.py` with positive acceptance tests), and
+  SERIOUS #36 (the SCREEN stage recorded a failed screen but gated
+  nothing — a failed or unparseable screen now escalates to
+  adjudication). See the component entries above.
 
 ## What is NOT true
 
-- The head is **not** `3db2fc19` (PR #4) and **not** `f39bde74`
-  (PR #5). The previous version of this file asserted both in
-  different sections — that internal contradiction was defect
-  D3. The only head claim is the one at the top of this file.
-- Open PRs are **not** none: PR #10 is open.
+- The head is **not** `3db2fc19` (PR #4), **not** `f39bde74`
+  (PR #5), and no longer `b082236d` (PR #12 era): the base head is
+  the one at the top of this file, read from the API 2026-12-09.
+- The quorum is **not** an unlanded PR: its code is in this tree,
+  it is wired into `attest_receipts.py`, and its tests — positive
+  acceptance included — run in CI under pytest.
+- An empty or truncated receipt chain does **not** verify: the
+  standalone verifier refuses both (the pre-2026-12-09 behavior
+  blessed an empty file as `CHAIN VALID`).
+- The screener is **not** advisory-only anymore: a failed screen
+  escalates to adjudication; it does not ship the failed work.
 - Model IDs do **not** have to be passed via environment to be
   correct: the code defaults are the exact-case live IDs (the
   pre-PR #5 gap is closed; overrides remain available). The old
   "casing must be passed via environment" line is retired.
-- The suite is **not** 40 tests (previous GT) and not 15: it is
-  51 by pytest / 50 by unittest on this tree, both green.
+- The suite is **not** 40 tests, not 51/50, and not 74/70: it is
+  89 by pytest / 80 by unittest on this tree, both green (the
+  difference is the 8 pytest-style quorum tests plus one
+  pytest-collected helper-named function in `test_crew.py`, which
+  unittest discover does not collect as tests).
 - ProofCrew was **not** submitted to the hackathon (see gaps).
 - A valid receipt chain does **not** prove the models' claims
   are true — it proves the recorded bytes were not altered
@@ -188,10 +233,13 @@ demo surface (D1, D2 below).
 ## How to verify
 
 - `python3 -m pytest tests/ -q` (with `requirements.txt`
-  installed) → expect 71 passed at this head;
-  `python3 -m unittest discover -s tests` → expect OK (70 tests).
+  installed) → expect 89 passed at this head;
+  `python3 -m unittest discover -s tests` → expect OK (80 tests;
+  unittest discover does not collect the pytest-style quorum
+  tests — CI runs pytest for exactly that reason).
 - `python3 verify_receipts.py <receipts.jsonl>` → chain check,
-  standard library only.
+  standard library only; an empty file and a chain truncated
+  before its `final` receipt both exit 1 with `CHAIN INVALID`.
 - Head check: `GET /repos/Savages-studios/proofcrew/git/ref/heads/main`.
 
 ## Estate rule

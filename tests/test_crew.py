@@ -132,6 +132,82 @@ class TestAdjudicationGate(unittest.TestCase):
         self.assertTrue(result.adjudicated)
 
 
+SCREEN_FAIL_A = json.dumps(
+    {
+        "worker_a": {"pass": False, "notes": "A contains a factual error"},
+        "worker_b": {"pass": True, "notes": "fine"},
+        "flags": ["worker A must be reworked"],
+    }
+)
+SCREEN_FAIL_B = json.dumps(
+    {
+        "worker_a": {"pass": True, "notes": "fine"},
+        "worker_b": {"pass": False, "notes": "B omits a required section"},
+        "flags": [],
+    }
+)
+
+
+class TestScreenGate(unittest.TestCase):
+    """The SCREEN stage gates (SERIOUS #36): a screener pass:false for
+    either worker escalates the run to adjudication, which reworks the
+    flagged work — the failed outputs no longer ship untouched. An
+    unparseable screen escalates too, under the crew's standing rule
+    that silence never counts as a pass."""
+
+    def test_screen_passed_truth_table(self):
+        self.assertTrue(crew_mod.screen_passed(json.loads(SCREEN_JSON)))
+        self.assertFalse(crew_mod.screen_passed(json.loads(SCREEN_FAIL_A)))
+        self.assertFalse(crew_mod.screen_passed(json.loads(SCREEN_FAIL_B)))
+        self.assertFalse(crew_mod.screen_passed(None))
+        self.assertFalse(crew_mod.screen_passed({}))
+        self.assertFalse(
+            crew_mod.screen_passed({"worker_a": {"pass": True}})
+        )
+
+    def test_failed_screen_escalates_despite_agreeing_reviews(self):
+        transport = FakeTransport(screen_json=SCREEN_FAIL_A)
+        result = crew_mod.run_crew("the task", transport, test_config())
+        self.assertFalse(result.screen_passed)
+        self.assertTrue(result.adjudicated)
+        self.assertEqual(transport.count(crew_mod.ADJUDICATE_SYSTEM), 1)
+        self.assertEqual(result.deliverable, "ADJUDICATED FINAL")
+        kinds = [r["kind"] for r in result.chain.receipts]
+        self.assertIn("adjudication", kinds)
+        self.assertNotIn("assembly", kinds)
+        adjudication = next(
+            r for r in result.chain.receipts if r["kind"] == "adjudication"
+        )
+        self.assertIn("screener", adjudication["payload"]["reason"])
+        # The adjudicator is handed the screen verdict it must resolve.
+        adjudicate_prompts = [
+            user for _, system, user in transport.calls
+            if system == crew_mod.ADJUDICATE_SYSTEM
+        ]
+        self.assertTrue(any("factual error" in p for p in adjudicate_prompts))
+        final = result.chain.receipts[-1]
+        self.assertIs(final["payload"]["screen_passed"], False)
+
+    def test_failed_screen_on_worker_b_escalates(self):
+        transport = FakeTransport(screen_json=SCREEN_FAIL_B)
+        result = crew_mod.run_crew("the task", transport, test_config())
+        self.assertTrue(result.adjudicated)
+        self.assertEqual(result.deliverable, "ADJUDICATED FINAL")
+
+    def test_unparseable_screen_escalates(self):
+        transport = FakeTransport(screen_json="the screen is fine, trust me")
+        result = crew_mod.run_crew("the task", transport, test_config())
+        self.assertFalse(result.screen_passed)
+        self.assertTrue(result.adjudicated)
+
+    def test_passing_screen_and_agreement_still_assembles(self):
+        transport = FakeTransport()
+        result = crew_mod.run_crew("the task", transport, test_config())
+        self.assertTrue(result.screen_passed)
+        self.assertFalse(result.adjudicated)
+        self.assertIs(result.chain.receipts[-1]["payload"]["screen_passed"], True)
+
+
 class TestGroundingHonesty(unittest.TestCase):
     def test_no_tavily_key_means_grounded_false_in_receipt(self):
         transport = FakeTransport()

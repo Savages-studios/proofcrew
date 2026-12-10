@@ -10,12 +10,16 @@ The design rule, end to end: **no agent grades its own homework.**
                  ``grounded: false`` — the crew never fakes a research call.
   3. SCREEN      Nemotron 3 Nano — which produced none of the work — screens
                  both outputs for errors, omissions, and incoherence.
+                 The screen GATES: if it fails either worker (or cannot
+                 be parsed), the run escalates to adjudication instead of
+                 shipping the failed work untouched.
   4. CROSS-VERIFY Each Super worker verifies the *other* worker's output.
                  Neither ever sees a verify prompt about its own work.
-  5. ADJUDICATE  Only if the cross-verification disagrees does Ultra return
-                 to produce the final, corrected deliverable. On agreement
-                 the two parts are assembled deterministically — no extra
-                 model call, no silent edits.
+  5. ADJUDICATE  Only if the cross-verification disagrees, or the screen
+                 failed either worker, does Ultra return to produce the
+                 final, corrected deliverable. On agreement with a passing
+                 screen the two parts are assembled deterministically — no
+                 extra model call, no silent edits.
 
 Citations are first-class: the sources Tavily actually retrieved are
 carried as structured data (title + URL) into worker B's receipt, into
@@ -64,8 +68,8 @@ Respond with JSON only:
 {"verdict": "agree" or "disagree", "issues": ["<each concrete problem, or empty if you agree>"]}
 Say "agree" only if you would stand behind this output as correct and complete for its assigned part."""
 
-ADJUDICATE_SYSTEM = """You are the adjudicator in ProofCrew. Two workers produced parts of a task and their cross-verification disagreed, so the decision escalates to you — and only in this case.
-Using the original task, both outputs, and both peer reviews, produce the final corrected deliverable for the whole task, resolving every disputed point. Output only the deliverable."""
+ADJUDICATE_SYSTEM = """You are the adjudicator in ProofCrew. Two workers produced parts of a task and the run escalated to you — because their cross-verification disagreed and/or the independent screener failed one or both outputs — and only in these cases.
+Using the original task, both outputs, the screen verdict, and both peer reviews, produce the final corrected deliverable for the whole task, resolving every disputed point. Output only the deliverable."""
 
 
 def extract_json(text: str) -> dict | None:
@@ -119,6 +123,25 @@ def needs_adjudication(review_a_on_b: dict | None, review_b_on_a: dict | None) -
     return verdict_of(review_a_on_b) != "agree" or verdict_of(review_b_on_a) != "agree"
 
 
+def screen_passed(screen: dict | None) -> bool:
+    """The screener's gate verdict: True only when the screen explicitly
+    passes BOTH workers.
+
+    Anything else — a ``pass: false`` for either worker, a missing entry,
+    or an unparseable screen — fails the gate and escalates the run to
+    adjudication, the same conservative rule the cross-verification uses:
+    silence or ambiguity never counts as a pass. Before this gate existed
+    a failed screen changed nothing downstream; now the failed work is
+    reworked by the adjudicator instead of shipping untouched."""
+    if not isinstance(screen, dict):
+        return False
+    for worker in ("worker_a", "worker_b"):
+        entry = screen.get(worker)
+        if not isinstance(entry, dict) or entry.get("pass") is not True:
+            return False
+    return True
+
+
 def evidence_sufficient(screen: dict | None) -> bool:
     """The screener's structured verdict on the grounded evidence.
 
@@ -160,6 +183,7 @@ class RunResult:
     adjudicated: bool
     grounded_worker_b: bool
     sources: list = field(default_factory=list)
+    screen_passed: bool = True
 
 
 def run_crew(
@@ -289,7 +313,11 @@ def run_crew(
         },
     )
 
-    # 5 — ADJUDICATE (Ultra) only on disagreement; else assemble as-is.
+    # 5 — ADJUDICATE (Ultra) on disagreement OR a failed screen; else
+    # assemble as-is. The screen gates here: a screener pass:false for
+    # either worker (or an unparseable screen) escalates to the
+    # adjudicator, which reworks the flagged work — a failed screen can
+    # no longer ship the workers' outputs unchanged.
     # Either way the deliverable ends with the deterministic Sources
     # section when the run was grounded, so citations survive into the
     # final answer on both paths. One gate applies to every consumer of
@@ -303,10 +331,20 @@ def run_crew(
     # retrieved; the gate governs citation, not the audit trail.
     cited = sources if evidence_sufficient(screen) else []
     section = sources_section(cited)
-    adjudicated = needs_adjudication(review_a, review_b)
+    passed_screen = screen_passed(screen)
+    adjudicated = needs_adjudication(review_a, review_b) or not passed_screen
     if adjudicated:
+        reasons = []
+        if not passed_screen:
+            reasons.append(
+                "screener failed one or both workers (or its verdict was "
+                "unparseable) — a failed screen escalates to adjudication"
+            )
+        if needs_adjudication(review_a, review_b):
+            reasons.append("cross-verification disagreement")
         adjudicate_user = (
             f"Original task:\n{task}\n\nWorker A output:\n{out_a}\n\nWorker B output:\n{out_b}\n\n"
+            f"Screen verdict: {json.dumps(screen) if screen else screen_raw}\n\n"
             f"Worker A's review of B: {json.dumps(review_a)}\n\nWorker B's review of A: {json.dumps(review_b)}"
         )
         if cited:
@@ -326,7 +364,7 @@ def run_crew(
             "adjudication",
             {
                 "model": config.planner_model,
-                "reason": "cross-verification disagreement",
+                "reason": "; ".join(reasons),
                 "output": deliverable,
             },
         )
@@ -341,7 +379,7 @@ def run_crew(
             "assembly",
             {
                 "adjudication_skipped": True,
-                "reason": "cross-verification agreement — parts assembled without alteration",
+                "reason": "cross-verification agreement and a passing screen — parts assembled without alteration",
             },
         )
 
@@ -351,6 +389,7 @@ def run_crew(
         {
             "deliverable_sha256": hashlib.sha256(deliverable.encode("utf-8")).hexdigest(),
             "adjudicated": adjudicated,
+            "screen_passed": passed_screen,
             "grounded_worker_b": grounded,
             "citations": [s["url"] for s in cited],
         },
@@ -362,4 +401,5 @@ def run_crew(
         adjudicated=adjudicated,
         grounded_worker_b=grounded,
         sources=sources,
+        screen_passed=passed_screen,
     )
